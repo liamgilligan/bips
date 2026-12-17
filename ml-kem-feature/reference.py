@@ -1,4 +1,5 @@
 import hashlib
+import secrets
 from typing import NamedTuple
 
 n = 256 # = 2^8
@@ -170,6 +171,14 @@ def G(c: bytes) -> (bytes, bytes):
     h = hashlib.sha3_512(c).digest()
     return (h[:32], h[32:])
 
+def H(s: bytes) -> bytes:
+    assert(type(s) is bytes)
+    return hashlib.sha3_256(s).digest()
+
+def J(s: bytes) -> bytes:
+    assert(type(s) is bytes)
+    return hashlib.shake_256(s).digest(32)
+
 def AddNTTs(a: list, b: list) -> list:
     assert(type(a) is list and len(a) == 256)
     assert(all(type(x) is int and 0 <= x and x < q for x in a))
@@ -300,3 +309,77 @@ def K_PKE_Decrypt(params: ParameterSet, dk_pke: bytes, c: bytes) -> bytes:
     k, eta_1, eta_2, d_u, d_v = params.k, params.eta_1, params.eta_2, params.d_u, params.d_v
     assert(type(dk_pke) is bytes and len(dk_pke) == 384 * k)
     assert(type(c) is bytes and len(c) == 32 * (d_u * k + d_v))
+    c_1 = c[0: 32 * d_u * k]
+    c_2 = c[32 * d_u * k : 32 * (d_u * k + d_v)]
+    u_prime = [[Decompress(a, d_u) for a in ByteDecode(c_1[32*d_u*i : 32*d_u*(i+1)], d_u)] for i in range(k)]
+    v_prime = [Decompress(a, d_v) for a in ByteDecode(c_2, d_v)]
+    s_hat = [ByteDecode(dk_pke[384*i : 384*(i+1)], 12) for i in range(k)]
+    su = NTT_inverse(DotProductNTTs(s_hat, [NTT(f) for f in u_prime]))
+    w = [(v_prime[i] - su[i]) % q for i in range(256)]
+    m = ByteEncode([Compress(a, 1) for a in w], 1)
+    return m
+
+def ML_KEM_KeyGen_internal(params: ParameterSet, d: bytes, z: bytes) -> (bytes, bytes):
+    assert(params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024))
+    assert(type(d) is bytes and len(d) == 32)
+    assert(type(z) is bytes and len(z) == 32)
+    ek_pke, dk_pke = K_PKE_KeyGen(params, d)
+    ek = ek_pke
+    dk = dk_pke + ek + H(ek) + z
+    return (ek, dk)
+
+def ML_KEM_Encaps_internal(params: ParameterSet, ek: bytes, m: bytes) -> (bytes, bytes):
+    assert(params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024))
+    assert(type(ek) is bytes and len(ek) == 384 * params.k + 32)
+    assert(type(m) is bytes and len(m) == 32)
+    K, r = G(m + H(ek))
+    c = K_PKE_Encrypt(params, ek, m, r)
+    return (K, c)
+
+def ML_KEM_Decaps_internal(params: ParameterSet, dk: bytes, c: bytes) -> bytes:
+    assert(params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024))
+    k, d_u, d_v = params.k, params.d_u, params.d_v
+    assert(type(dk) is bytes and len(dk) == 768 * k + 96)
+    assert(type(c) is bytes and len(c) == 32 * (d_u * k + d_v))
+    dk_pke = dk[0 : 384 * k]
+    ek_pke = dk[384 * k : 768 * k + 32]
+    h = dk[768 * k + 32 : 768 * k + 64]
+    z = dk[768 * k + 64 : 768 * k + 96]
+    m_prime = K_PKE_Decrypt(params, dk_pke, c)
+    K_prime, r_prime = G(m_prime + h)
+    K_bar = J(z + c)
+    c_prime = K_PKE_Encrypt(params, ek_pke, m_prime, r_prime)
+    if c != c_prime:
+        K_prime = K_bar
+    return K_prime
+
+def ML_KEM_KeyGen(params: ParameterSet) -> (bytes, bytes):
+    assert(params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024))
+    # This is not to be used under any circumstances
+    d = secrets.token_bytes(32)
+    z = secrets.token_bytes(32)
+    if d is None or z is None:
+        raise Exception
+    return ML_KEM_KeyGen_internal(params, d, z)
+
+def ML_KEM_Encaps(params: ParameterSet, ek: bytes) -> (bytes, bytes):
+    assert(params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024))
+    assert(type(ek) is bytes and len(ek) == 384 * params.k + 32)
+    # Modulus check: every coefficient of t_hat must already be reduced mod q
+    for i in range(params.k):
+        t = ek[384 * i : 384 * (i + 1)]
+        assert(ByteEncode(ByteDecode(t, 12), 12) == t)
+    # This is not to be used under any circumstances
+    m = secrets.token_bytes(32)
+    if m is None:
+        raise Exception
+    return ML_KEM_Encaps_internal(params, ek, m)
+
+def ML_KEM_Decaps(params: ParameterSet, dk: bytes, c: bytes) -> bytes:
+    assert(params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024))
+    k, d_u, d_v = params.k, params.d_u, params.d_v
+    assert(type(dk) is bytes and len(dk) == 768 * k + 96)
+    assert(type(c) is bytes and len(c) == 32 * (d_u * k + d_v))
+    # Hash check: the stored H(ek) must match ek
+    assert(H(dk[384 * k : 768 * k + 32]) == dk[768 * k + 32 : 768 * k + 64])
+    return ML_KEM_Decaps_internal(params, dk, c)
